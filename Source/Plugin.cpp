@@ -57,12 +57,18 @@ struct Editor : AudioProcessorEditor {
     auto show = [this, &state] { auto path = state.state.getProperty("ir").toString();
       irName.setText(path.isEmpty() ? String("Gabinete interno") : File(path).getFileName(), dontSendNotification); };
     show();
-    load.onClick = [this, setIr, show] {
+    Component::SafePointer<Editor> safe(this);
+    std::function<void(const FileChooser&)> done = [setIr, show, safe](const FileChooser& fc) {
+      if (safe.getComponent() == nullptr) return;
+      const File file = fc.getResult();
+      if (file == File()) return;
+      setIr(file);
+      show();
+    };
+    load.onClick = [this, done] {
       chooser = std::make_unique<FileChooser>("Elige un IR", File(), "*.wav;*.aif;*.aiff");
-      chooser->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
-        [setIr, show, safe = Component::SafePointer<Editor>(this)](const FileChooser& f) {
-          if (safe == nullptr || f.getResult() == File()) return;
-          setIr(f.getResult()); show(); });
+      const int flags = FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles;
+      chooser->launchAsync(flags, done);
     };
     clear.onClick = [setIr, show] { setIr(File()); show(); };
     mode.addItemList({ "Room", "Hall", "Plate" }, 1);
