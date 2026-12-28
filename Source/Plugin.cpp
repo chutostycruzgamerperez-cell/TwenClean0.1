@@ -10,7 +10,7 @@ static const std::vector<Section> sections {
   { "DISTORTION", "dsOn", false, { {"dsDrive","Dist",.5f}, {"dsTone","Tono",.5f}, {"dsLevel","Nivel",.5f} } },
   { "AMPLIFICADOR (estilo Twin)", "bright", false, { {"vol","Volumen",.4f}, {"treble","Agudos",.6f}, {"mid","Medios",.5f},
                                   {"bass","Graves",.5f}, {"spring","Reverb",.2f}, {"master","Master",.5f} } },
-  { "CHORUS", "chOn", false, { {"chRate","Velocidad",.3f}, {"chDepth","Prof.",.4f}, {"chMix","Mezcla",.5f} } },
+  { "CHORUS", "chOn", false, { {"chRate","Velocidad",.3f}, {"chDepth","Prof.",.4f} } },
   { "DELAY",  "dlOn", false, { {"dlTime","Tiempo",.35f}, {"dlFb","Repet.",.35f}, {"dlMix","Mezcla",.3f} } },
   { "REVERB", "rvOn", false, { {"rvSize","Tamaño",.6f}, {"rvDamp","Apagado",.4f}, {"rvMix","Mezcla",.3f} } } };
 
@@ -23,6 +23,7 @@ static APVTS::ParameterLayout layout() {
       l.add(std::make_unique<AudioParameterFloat>(ParameterID{k.id,1},
             String(s.title).upToFirstOccurrenceOf(" ",false,false) + " " + String::fromUTF8(k.name), 0.0f, 1.0f, k.def));
   }
+  l.add(std::make_unique<AudioParameterChoice>(ParameterID{"rvMode",1}, "Reverb Modo", StringArray{"Room","Hall","Plate"}, 1));
   return l;
 }
 
@@ -30,10 +31,15 @@ using Filter = dsp::ProcessorDuplicator<dsp::IIR::Filter<float>, dsp::IIR::Coeff
 using Co = dsp::IIR::ArrayCoefficients<float>;
 
 struct Editor : AudioProcessorEditor {
+  TextButton load { "Cargar IR" }, clear { "Quitar IR" };
+  Label irName;
+  ComboBox mode;
+  std::unique_ptr<APVTS::ComboBoxAttachment> modeAtt;
+  std::unique_ptr<FileChooser> chooser;
   struct Panel { GroupComponent box; ToggleButton on; OwnedArray<Slider> sliders; OwnedArray<Label> labels;
                  std::unique_ptr<APVTS::ButtonAttachment> ba; OwnedArray<APVTS::SliderAttachment> sa; };
   OwnedArray<Panel> panels;
-  Editor(AudioProcessor& p, APVTS& state) : AudioProcessorEditor(p) {
+  Editor(AudioProcessor& p, APVTS& state, std::function<void(File)> setIr) : AudioProcessorEditor(p) {
     for (auto& s : sections) {
       auto* x = panels.add(new Panel());
       x->box.setText(s.title); addAndMakeVisible(x->box);
@@ -47,9 +53,29 @@ struct Editor : AudioProcessorEditor {
         lb->setJustificationType(Justification::centred); addAndMakeVisible(lb);
       }
     }
+    for (Component* c : { (Component*) &load, (Component*) &clear, (Component*) &irName, (Component*) &mode }) addAndMakeVisible(c);
+    auto show = [this, &state] { auto path = state.state.getProperty("ir").toString();
+      irName.setText(path.isEmpty() ? String("Gabinete interno") : File(path).getFileName(), dontSendNotification); };
+    show();
+    load.onClick = [this, setIr, show] {
+      chooser = std::make_unique<FileChooser>("Elige un IR", File(), "*.wav;*.aif;*.aiff");
+      chooser->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+        [setIr, show, safe = Component::SafePointer<Editor>(this)](const FileChooser& f) {
+          if (safe == nullptr || f.getResult() == File()) return;
+          setIr(f.getResult()); show(); });
+    };
+    clear.onClick = [setIr, show] { setIr(File()); show(); };
+    mode.addItemList({ "Room", "Hall", "Plate" }, 1);
+    modeAtt = std::make_unique<APVTS::ComboBoxAttachment>(state, "rvMode", mode);
     setSize(780, 480);
   }
-  void paint(Graphics& g) override { g.fillAll(Colour(0xff1c1c1e)); }
+  void paint(Graphics& g) override { g.fillAll(Colour(0xff1c1c1e));
+    const uint32 colors[] { 0xff6b5e0c, 0xff7a3d0c, 0xff2c3035, 0xff17406e, 0xff55585f, 0xff34505e };
+    for (int i = 0; i < panels.size(); ++i) {
+      g.setColour(Colour(colors[i]));
+      g.fillRoundedRectangle(panels[i]->box.getBounds().reduced(3).toFloat(), 10.0f);
+    }
+  }
   void place(Panel& p, Rectangle<int> r) {
     p.box.setBounds(r); r.reduce(10, 18);
     p.on.setBounds(r.removeFromTop(24));
@@ -66,18 +92,32 @@ struct Editor : AudioProcessorEditor {
     place(*panels[2], amp);
     int w = r.getWidth() / 3;
     place(*panels[3], r.removeFromLeft(w)); place(*panels[4], r.removeFromLeft(w)); place(*panels[5], r);
+    auto a = panels[2]->on.getBounds().withTrimmedLeft(100);
+    load.setBounds(a.removeFromLeft(100)); a.removeFromLeft(8);
+    clear.setBounds(a.removeFromLeft(100)); a.removeFromLeft(8); irName.setBounds(a);
+    mode.setBounds(panels[5]->on.getBounds().removeFromRight(90));
+    panels[2]->on.setSize(90, 24); panels[5]->on.setSize(110, 24);
   }
 };
 
 struct TwinClean : AudioProcessor {
   APVTS state { *this, nullptr, "params", layout() };
   dsp::Oversampling<float> os { 2, 2, dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, true };
-  Filter odHp, odLp, dsLp, bass, mid, treble, bright, cabHp, cabPk, cabLp;
+  Filter odHp, odLp, dcHp, dsScoop, dsLp, bass, mid, treble, bright, cabHp, cabPk, cabLp;
   dsp::Chorus<float> chorus;
   dsp::DelayLine<float, dsp::DelayLineInterpolationTypes::Linear> delay { 1 << 19 };
   dsp::Reverb spring, reverb;
   SmoothedValue<float> time;
   double sr = 44100;
+  dsp::Convolution conv;
+  std::atomic<bool> irOn { false };
+
+  void loadIr(const File& f) {
+    const bool ok = f.existsAsFile();
+    if (ok) conv.loadImpulseResponse(f, dsp::Convolution::Stereo::yes, dsp::Convolution::Trim::yes, 0);
+    irOn = ok;
+    state.state.setProperty("ir", ok ? f.getFullPathName() : String(), nullptr);
+  }
 
   TwinClean() : AudioProcessor(BusesProperties().withInput("In", AudioChannelSet::stereo(), true)
                                                .withOutput("Out", AudioChannelSet::stereo(), true)) {}
@@ -88,10 +128,10 @@ struct TwinClean : AudioProcessor {
     dsp::ProcessSpec spec { rate, (uint32) block, (uint32) getTotalNumOutputChannels() };
     os.reset(); os.initProcessing((size_t) block);
     setLatencySamples(roundToInt(os.getLatencyInSamples()));
-    for (auto* f : { &odHp, &odLp, &dsLp, &bass, &mid, &treble, &bright, &cabHp, &cabPk, &cabLp }) {
+    for (auto* f : { &odHp, &odLp, &dcHp, &dsScoop, &dsLp, &bass, &mid, &treble, &bright, &cabHp, &cabPk, &cabLp }) {
       *f->state = Co::makeAllPass(rate, 1000.0f); f->prepare(spec); }
-    chorus.prepare(spec); delay.prepare(spec); spring.prepare(spec); reverb.prepare(spec);
-    time.reset(rate, 0.2); time.setCurrentAndTargetValue((float) rate * (0.04f + v("dlTime") * 0.96f));
+    conv.prepare(spec); chorus.prepare(spec); delay.prepare(spec); spring.prepare(spec); reverb.prepare(spec);
+    time.reset(rate, 0.2); time.setCurrentAndTargetValue((float) rate * (0.0125f + v("dlTime") * 0.7875f));
   }
   void releaseResources() override {}
   bool isBusesLayoutSupported(const BusesLayout& l) const override {
@@ -105,9 +145,11 @@ struct TwinClean : AudioProcessor {
     dsp::ProcessContextReplacing<float> ctx(block);
     const bool od = v("odOn") > .5f, ds = v("dsOn") > .5f;
 
-    *odHp.state = Co::makeFirstOrderHighPass(sr, 180.0f);
+    *odHp.state = Co::makeFirstOrderHighPass(sr, 500.0f);
     *odLp.state = Co::makeLowPass(sr, 1200.0f + 5000.0f * v("odTone"));
-    *dsLp.state = Co::makeLowPass(sr, 800.0f + 6000.0f * v("dsTone"));
+    *dcHp.state = Co::makeHighPass(sr, 30.0f);
+    *dsScoop.state = Co::makePeakFilter(sr, 600.0f, .8f, Decibels::decibelsToGain(-7.0f));
+    *dsLp.state = Co::makeHighShelf(sr, 1200.0f, .7f, Decibels::decibelsToGain((v("dsTone") - .6f) * 24.0f));
     *bass.state = Co::makeLowShelf(sr, 120.0f, .7f, Decibels::decibelsToGain((v("bass") - .5f) * 20.0f));
     *mid.state = Co::makePeakFilter(sr, 450.0f, .7f, Decibels::decibelsToGain(-5.0f + (v("mid") - .5f) * 14.0f));
     *treble.state = Co::makeHighShelf(sr, 2200.0f, .7f, Decibels::decibelsToGain((v("treble") - .5f) * 20.0f));
@@ -124,14 +166,14 @@ struct TwinClean : AudioProcessor {
       auto* d = up.getChannelPointer(c);
       for (size_t i = 0; i < up.getNumSamples(); ++i) {
         float x = d[i];
-        if (od) x = std::tanh(x * odG) * v("odLevel") * 0.8f;
-        if (ds) x = jlimit(-0.7f, 0.7f, x * dsG) * v("dsLevel") * 0.6f;
+        if (od) { const float y = x * odG; x = (y > 0 ? std::tanh(y) : std::tanh(y * .6f) / .75f) * v("odLevel") * 0.8f; }
+        if (ds) x = std::tanh(2.5f * jlimit(-1.0f, 1.0f, x * dsG)) * v("dsLevel") * 0.4f;
         d[i] = x;
       }
     }
     os.processSamplesDown(block);
-    if (od) odLp.process(ctx);
-    if (ds) dsLp.process(ctx);
+    if (od) { odLp.process(ctx); dcHp.process(ctx); }
+    if (ds) { dsScoop.process(ctx); dsLp.process(ctx); }
 
     // Previo: mucho margen limpio, satura solo al final del volumen
     const float g = 0.5f + 6.0f * v("vol") * v("vol");
@@ -139,17 +181,19 @@ struct TwinClean : AudioProcessor {
       auto* d = buf.getWritePointer(c);
       for (int i = 0; i < buf.getNumSamples(); ++i) d[i] = std::tanh(d[i] * g * 0.6f) / 0.6f;
     }
-    for (auto* f : { &bass, &mid, &treble, &bright, &cabHp, &cabPk, &cabLp }) f->process(ctx);
+    for (auto* f : { &bass, &mid, &treble, &bright }) f->process(ctx);
+    if (irOn) { conv.process(ctx); buf.applyGain(6.0f); }
+    else for (auto* f : { &cabHp, &cabPk, &cabLp }) f->process(ctx);
     spring.setParameters({ .45f, .25f, v("spring") * .2f, .5f - v("spring") * .1f, .6f, 0.0f });
     spring.process(ctx);
 
     if (v("chOn") > .5f) {
       chorus.setRate(0.2f + 4.0f * v("chRate")); chorus.setDepth(v("chDepth") * .5f);
-      chorus.setCentreDelay(8.0f); chorus.setFeedback(0.0f); chorus.setMix(v("chMix"));
+      chorus.setCentreDelay(8.0f); chorus.setFeedback(0.0f); chorus.setMix(.5f);
       chorus.process(ctx);
     }
 
-    time.setTargetValue((float) sr * (0.04f + v("dlTime") * 0.96f));
+    time.setTargetValue((float) sr * (0.0125f + v("dlTime") * 0.7875f));
     const bool dl = v("dlOn") > .5f;
     const float fb = v("dlFb") * .85f, mix = v("dlMix");
     for (int i = 0; i < buf.getNumSamples(); ++i) {
@@ -163,13 +207,15 @@ struct TwinClean : AudioProcessor {
     }
 
     if (v("rvOn") > .5f) {
-      reverb.setParameters({ v("rvSize"), v("rvDamp"), v("rvMix") * .33f, .5f - v("rvMix") * .25f, 1.0f, 0.0f });
+      const int m = jlimit(0, 2, (int) v("rvMode"));
+      const float base[] { .3f, .8f, .65f }, damp[] { .3f, .1f, -.2f };
+      reverb.setParameters({ jlimit(0.0f, 1.0f, base[m] + (v("rvSize") - .5f) * .35f), jlimit(0.0f, 1.0f, v("rvDamp") + damp[m]), v("rvMix") * .33f, .5f - v("rvMix") * .25f, 1.0f, 0.0f });
       reverb.process(ctx);
     }
     buf.applyGain(v("master") * 1.4f);
   }
 
-  AudioProcessorEditor* createEditor() override { return new Editor(*this, state); }
+  AudioProcessorEditor* createEditor() override { return new Editor(*this, state, [this](File f) { loadIr(f); }); }
   bool hasEditor() const override { return true; }
   const String getName() const override { return "Twin Clean"; }
   bool acceptsMidi() const override { return false; }
@@ -182,6 +228,9 @@ struct TwinClean : AudioProcessor {
   void changeProgramName(int, const String&) override {}
   void getStateInformation(MemoryBlock& m) override { if (auto x = state.copyState().createXml()) copyXmlToBinary(*x, m); }
   void setStateInformation(const void* d, int n) override {
-    if (auto x = getXmlFromBinary(d, n)) state.replaceState(ValueTree::fromXml(*x)); }
+    if (auto x = getXmlFromBinary(d, n)) {
+      state.replaceState(ValueTree::fromXml(*x));
+      loadIr(File(state.state.getProperty("ir").toString()));
+    } }
 };
 AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new TwinClean(); }
